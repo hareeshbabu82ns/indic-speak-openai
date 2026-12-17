@@ -128,6 +128,22 @@
       "created": 1794666242
     },
     {
+      "id": "whisper-large-v3-turbo",
+      "repo_id": "openai/whisper-large-v3-turbo",
+      "modality": "asr",
+      "backend": "transformers",
+      "quantization": "fp16",
+      "adapter": "transformers-asr",
+      "description": "Whisper large-v3-turbo on PyTorch (MPS / CUDA / CPU). English route for model=auto when MLX large-v3 is not downloaded.",
+      "default_params": {
+        "language": "auto"
+      },
+      "aliases": [],
+      "context_length": null,
+      "chat_template": null,
+      "created": 1797523838
+    },
+    {
       "id": "indic-translate",
       "repo_id": "bodhan-ai/indic-translate",
       "modality": "translation",

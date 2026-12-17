@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field  # noqa: E402
 from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa: E402
 
 import asr_engine  # noqa: E402
+import asr_service  # noqa: E402
 import translation_engine  # noqa: E402
 import tts_engine  # noqa: E402
 from audio_utils import (ASR_SR, AUDIO_FORMATS, STREAMABLE_FORMATS, TTS_SR, Mp3StreamEncoder, decode_audio,  # noqa: E402
@@ -60,6 +61,7 @@ manager = ModelManager(os.getenv("MODELS_CONFIG", str(BASE_DIR / "config" / "mod
 manager.register_factory("tts", tts_engine.create_adapter)
 manager.register_factory("asr", asr_engine.create_adapter)
 manager.register_factory("translation", translation_engine.create_adapter)
+asr_router = asr_service.AsrRouter(manager)
 MAX_TRANSLATION_CHARS = int(os.getenv("MAX_TRANSLATION_CHARS", "100000"))
 
 
@@ -113,7 +115,7 @@ app.add_middleware(
     allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
     expose_headers=["Content-Disposition", "X-File-Id", "X-File-Url", "X-Audio-Duration", "X-Generation-Time",
                     "X-RTF", "X-Model", "X-Voice", "X-Sample-Rate", "X-Language", "X-Script-Mode",
-                    "X-Target-Language"],
+                    "X-Target-Language", "X-ASR-Route", "Location"],
 )
 
 
@@ -397,25 +399,32 @@ async def list_voices(model: Optional[str] = Query(None, description="TTS model 
 # ----------------------------------------------------------------------------
 # Speech-to-Text
 # ----------------------------------------------------------------------------
-async def _transcribe(file: UploadFile, model: Optional[str], language: Optional[str], prompt: Optional[str],
-                      response_format: str, temperature: float, mode: str, save: bool, task: str, chunk_seconds: float):
-    fmt = (response_format or "json").lower()
-    if fmt not in asr_engine.RESPONSE_FORMATS:
-        raise ModelError(f"response_format must be one of {', '.join(asr_engine.RESPONSE_FORMATS)}.", param="response_format")
+async def _read_upload(file: UploadFile) -> bytes:
     content = await file.read()
     if not content:
         raise ModelError("Uploaded file is empty.", param="file")
     if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
         raise ModelError(f"Upload exceeds {MAX_UPLOAD_MB} MB.", status=413, code="file_too_large", param="file")
+    return content
 
-    spec = await manager.ensure_loaded(model, "asr")
-    defaults = spec.get("default_params", {})
-    language = language if language is not None else defaults.get("language")
-    mode = asr_engine.normalize_mode(mode or defaults.get("mode"))
+
+async def _run_asr(content: bytes, model: Optional[str], language: Optional[str], prompt: Optional[str],
+                   temperature: float, mode: str, task: str, chunk_seconds: float):
+    """Decode, pick and load the model, transcribe. Returns (record, spec, stats).
+
+    `model="auto"` routes between the Indic model and Whisper (see asr_service)."""
     try:
         wav = await asyncio.get_running_loop().run_in_executor(None, decode_audio, content, ASR_SR)
     except ValueError as e:
         raise ModelError(str(e), param="file", code="invalid_audio")
+    route, lid = None, None
+    if asr_service.is_auto(model):
+        spec, language, route, lid = await asr_router.route(wav, language)
+    else:
+        spec = await manager.ensure_loaded(model, "asr")
+    defaults = spec.get("default_params", {})
+    language = language if language is not None else defaults.get("language")
+    mode = asr_engine.normalize_mode(mode or defaults.get("mode"))
 
     def job():
         t0 = time.time()
@@ -426,8 +435,24 @@ async def _transcribe(file: UploadFile, model: Optional[str], language: Optional
                         "rtf": round(elapsed / max(record["duration"], 1e-4), 3)}
 
     record, stats = await manager.run(job)
+    if route:
+        stats["route"] = route
+    if lid:
+        stats["language_id"] = lid
+    return record, spec, stats
+
+
+async def _transcribe(file: UploadFile, model: Optional[str], language: Optional[str], prompt: Optional[str],
+                      response_format: str, temperature: float, mode: str, save: bool, task: str, chunk_seconds: float):
+    fmt = (response_format or "json").lower()
+    if fmt not in asr_engine.RESPONSE_FORMATS:
+        raise ModelError(f"response_format must be one of {', '.join(asr_engine.RESPONSE_FORMATS)}.", param="response_format")
+    content = await _read_upload(file)
+    record, spec, stats = await _run_asr(content, model, language, prompt, temperature, mode, task, chunk_seconds)
     headers = {"X-Model": spec["id"], "X-Language": str(record["language"]), "X-Generation-Time": str(stats["total_s"]),
                "X-Script-Mode": record["mode"]}
+    if stats.get("route"):
+        headers["X-ASR-Route"] = stats["route"]
     if save:
         file_id = _new_file_id("asr")
         _save_transcript(file_id, record, spec["id"], file.filename, content, stats)
@@ -441,7 +466,8 @@ async def _transcribe(file: UploadFile, model: Optional[str], language: Optional
 @app.post("/v1/audio/transcriptions", tags=["Audio"])
 async def audio_transcriptions(
     file: UploadFile = File(..., description="Audio file (wav, mp3, m4a, ogg, webm, flac)"),
-    model: Optional[str] = Form(None, description="ASR model id or alias (indic-transcribe, whisper-large-v3, whisper-1, ...)"),
+    model: Optional[str] = Form(None, description="ASR model id or alias (indic-transcribe, whisper-large-v3, whisper-1, ...), "
+                                                  "or 'auto' to route English to Whisper and Indic languages to the Indic model"),
     language: Optional[str] = Form(None, description="ISO-639 language code, or 'auto' / omitted for detection"),
     prompt: Optional[str] = Form(None, description="Optional context prompt (Whisper models)"),
     response_format: str = Form("json", description="json, text, verbose_json, srt or vtt"),
@@ -452,6 +478,63 @@ async def audio_transcriptions(
 ):
     """OpenAI-compatible transcription."""
     return await _transcribe(file, model, language, prompt, response_format, temperature, mode, save, "transcribe", chunk_seconds)
+
+
+async def _job_runner(content: bytes, filename: Optional[str], params: dict) -> dict:
+    record, spec, stats = await _run_asr(content, params["model"], params["language"], params.get("prompt"),
+                                         params["temperature"], params["mode"], "transcribe", params["chunk_seconds"])
+    result = {k: record[k] for k in ("task", "language", "duration", "text", "segments", "mode")}
+    result.update(model=spec["id"], route=stats.get("route"), stats=stats)
+    lid = stats.get("language_id") or {}
+    result["language_scores"] = lid.get("scores")
+    if params.get("save"):
+        file_id = _new_file_id("asr")
+        _save_transcript(file_id, record, spec["id"], filename, content, stats)
+        result["file_id"] = file_id
+    return result
+
+
+asr_jobs = asr_service.TranscriptionJobs(_job_runner, ttl_hours=float(os.getenv("ASR_JOB_TTL_HOURS", "24")))
+
+
+@app.post("/v1/audio/transcriptions/jobs", tags=["Audio"], status_code=202)
+async def create_transcription_job(
+    file: UploadFile = File(..., description="Audio file (wav, mp3, m4a, ogg, webm, flac)"),
+    model: str = Form("auto", description="'auto' (default) routes English to Whisper and Indic languages to the Indic model; "
+                                          "or any ASR model id"),
+    language: Optional[str] = Form(None, description="Optional language hint (ISO-639); omitted = detect"),
+    prompt: Optional[str] = Form(None, description="Optional context prompt (Whisper models)"),
+    temperature: float = Form(0.0, ge=0.0, le=1.0),
+    mode: str = Form("native", description="Indic script mode: native, mixed (itn) or romanised"),
+    save: bool = Form(False, description="Also keep the upload and transcript on this server (off by default)"),
+    chunk_seconds: float = Form(30.0, ge=5.0, le=30.0),
+):
+    """Queue a transcription and return a job id at once. Poll GET /v1/audio/transcriptions/jobs/{id}
+    until status is completed (result holds text, language, segments) or failed (error.retryable says
+    whether submitting again may help). Jobs run one at a time; DELETE the job once you have the result."""
+    content = await _read_upload(file)
+    params = {"model": model, "language": language, "prompt": prompt, "temperature": temperature,
+              "mode": mode, "save": save, "chunk_seconds": chunk_seconds}
+    job = asr_jobs.submit(content, file.filename, params)
+    return JSONResponse(job, status_code=202, headers={"Location": f"/v1/audio/transcriptions/jobs/{job['id']}"})
+
+
+@app.get("/v1/audio/transcriptions/jobs", tags=["Audio"])
+async def list_transcription_jobs():
+    """Jobs still held in memory, newest first (without results)."""
+    return {"object": "list", "data": asr_jobs.list(), "counts": asr_jobs.counts()}
+
+
+@app.get("/v1/audio/transcriptions/jobs/{job_id}", tags=["Audio"])
+async def get_transcription_job(job_id: str):
+    """Status: queued, running, completed or failed. 404 when unknown (expired or the server restarted)."""
+    return asr_jobs.public(job_id)
+
+
+@app.delete("/v1/audio/transcriptions/jobs/{job_id}", tags=["Audio"])
+async def delete_transcription_job(job_id: str):
+    """Forget a job and its transcript; a queued job is cancelled."""
+    return asr_jobs.delete(job_id)
 
 
 @app.post("/v1/audio/translations", tags=["Audio"])
@@ -988,6 +1071,12 @@ async def health():
         },
         "loaded_models": loaded,
         "defaults": dict(manager.defaults),
+        "asr": {
+            "auto_route": asr_router.describe(),
+            "models": [{"id": m["id"], "status": m["status"], "backend": m["backend"]}
+                       for m in manager.list_models() if m["modality"] == "asr"],
+            "jobs": asr_jobs.counts(),
+        },
         "sample_rates": {"tts": TTS_SR, "asr": ASR_SR},
     }
 
