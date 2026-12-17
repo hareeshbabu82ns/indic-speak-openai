@@ -106,6 +106,22 @@ class IndicTranscribe(ASRAdapter):
         self.device = _torch_device()
         self.asr = self._module.IndicTranscribe.from_pretrained(local_dir, device=self.device)
 
+    def language_scores(self, wav: np.ndarray, window: float = 20.0) -> List[List[tuple]]:
+        """Spoken-language ID only (no decode): one `[(lang, prob), ...]` list per window.
+
+        Clips up to 45 s are one window. Longer audio gets windows spread across it
+        (about one per 30 s, 3 to 10), so a recording that switches language partway
+        shows it. Used to route English audio to Whisper without misrouting code-mixed speech."""
+        import torch
+        audio = torch.from_numpy(np.ascontiguousarray(wav))
+        total = audio.shape[-1]
+        if total <= int(45 * TARGET_SR):
+            return [self.asr.identify(audio)]
+        w = int(window * TARGET_SR)
+        n = int(min(10, max(3, total / TARGET_SR // 30)))
+        starts = [int((total - w) * (i + 1) / (n + 1)) for i in range(n)]
+        return [self.asr.identify(audio[s:s + w]) for s in starts]
+
     def transcribe(self, wav, language, mode, task, temperature, prompt, chunk_seconds):
         import torch
         audio = torch.from_numpy(np.ascontiguousarray(wav))

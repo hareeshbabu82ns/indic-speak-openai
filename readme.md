@@ -114,7 +114,8 @@ with open("speech.mp3", "rb") as audio:
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `POST` | `/v1/audio/speech` | TTS: `mp3`, `wav`, `flac`, `pcm`; `stream`, `speed`, `style`, `save` |
-| `POST` | `/v1/audio/transcriptions` | ASR: `json`, `text`, `verbose_json`, `srt`, `vtt`; `language`, `mode` |
+| `POST` | `/v1/audio/transcriptions` | ASR: `json`, `text`, `verbose_json`, `srt`, `vtt`; `language`, `mode`; `model=auto` routes (below) |
+| `POST` `GET` `DELETE` | `/v1/audio/transcriptions/jobs`, `/v1/audio/transcriptions/jobs/{id}` | Background transcription for long recordings (below) |
 | `POST` | `/v1/audio/translations` | English (Whisper) or romanised (Indic-Transcribe) transcript |
 | `GET` | `/v1/audio/voices`, `/v1/audio/languages` | Voice and language catalogs per model |
 | `POST` | `/v1/chat/completions` | OpenAI chat completions served by translation models; `target_language`, `task`, `script`, `stream` |
@@ -129,6 +130,24 @@ with open("speech.mp3", "rb") as audio:
 | `GET` | `/v1/hf/inspect?repo_id=` | Detect modality, backend, size of a Hub repository |
 | `GET` | `/v1/system/status`, `/v1/system/settings`, `/health` | Memory, loaded models, limits |
 
+## Speech to text for other apps (auto routing and jobs)
+
+`model=auto` picks the model per recording:
+
+- Language hint `en` goes to Whisper; any other hint goes to `indic-transcribe`.
+- With no hint, `indic-transcribe` identifies the language first. Only audio that is confidently English in every window (probability 0.85 or more, `ASR_ENGLISH_MIN_PROB`) goes to Whisper. Everything else, including Telugu or Hindi mixed with English, stays on `indic-transcribe`, which handles code-mixed speech and is decoded as the main Indic language. English words inside Indic speech come out in the native script (a limit of this checkpoint).
+- Whisper is `ASR_ENGLISH_MODEL` if set, else the first of `whisper-large-v3` (MLX) and `whisper-large-v3-turbo` that is already downloaded, so routing never starts a download. With neither, English stays on `indic-transcribe`. `ASR_INDIC_MODEL` overrides the Indic model.
+
+Long recordings go through jobs so the client does not hold a request open:
+
+```bash
+curl -F file=@note.m4a -F language=te http://localhost:8000/v1/audio/transcriptions/jobs   # 202 {"id": "asrjob_...", "status": "queued"}
+curl http://localhost:8000/v1/audio/transcriptions/jobs/asrjob_...                         # queued | running | completed | failed
+curl -X DELETE http://localhost:8000/v1/audio/transcriptions/jobs/asrjob_...               # forget it once read
+```
+
+`model` defaults to `auto` and `save` to `false`. A completed job's `result` has `text`, `language`, `duration`, `segments` (`start`, `end`, `text`), `model`, `route` (for example `detected:te`) and `language_scores`. A failed job's `error` has `message`, `code`, `status` and `retryable`. Jobs run one at a time, live in memory for `ASR_JOB_TTL_HOURS` (24) and are lost on restart; a 404 means submit again. `/health` reports the ASR models, where `auto` routes and job counts under `asr`.
+
 ## Notes
 
 - `indic-transcribe-core` emits native script only. `mode=romanised` and `/v1/audio/translations` return an ISO 15919 transliteration; `mode=mixed` returns native script. The delivered mode is in the `X-Script-Mode` header.
@@ -140,6 +159,7 @@ with open("speech.mp3", "rb") as audio:
 
 ```bash
 python test_api.py
+python test_asr_routing.py      # offline checks of model=auto routing decisions
 ```
 
 Runs against a live server; `--skip-lifecycle` skips the model download test. The translation group runs inference when a translation model is on disk (`--translation-model ID` picks one); `--only translation,system` runs selected groups.
