@@ -27,7 +27,7 @@ import uuid
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from asr_engine import normalize_language
-from model_manager import ModelError, ModelManager
+from model_manager import PRIORITY_NORMAL, ModelError, ModelManager
 
 logger = logging.getLogger("asr_service")
 
@@ -63,7 +63,8 @@ class AsrRouter:
         return {"indic": self.indic_model(), "english": english or self.indic_model(),
                 "english_fallback_to_indic": english is None}
 
-    async def route(self, wav, language: Optional[str]) -> Tuple[dict, Optional[str], str, Optional[dict]]:
+    async def route(self, wav, language: Optional[str],
+                    priority: int = PRIORITY_NORMAL) -> Tuple[dict, Optional[str], str, Optional[dict]]:
         """Pick the model for this audio.
 
         Returns (spec, language to decode with, reason, language scores or None)."""
@@ -79,7 +80,7 @@ class AsrRouter:
             scorer = getattr(self.manager.adapter(indic["id"]), "language_scores", None)
             return scorer(wav) if scorer else None
 
-        windows = await self.manager.run(score)
+        windows = await self.manager.run(score, priority=priority)
         if not windows:             # an Indic model without language ID: let it decide
             return indic, None, "default", None
         decision = decide_language(windows, ENGLISH_MIN_PROB)
@@ -129,8 +130,14 @@ Runner = Callable[[bytes, Optional[str], dict], Awaitable[dict]]
 
 
 class TranscriptionJobs:
-    def __init__(self, runner: Runner, ttl_hours: float = 24.0, max_jobs: int = 1000):
+    def __init__(self, runner: Runner, ttl_hours: float = 24.0, max_jobs: int = 1000,
+                 live=None, live_hold_s: float = 0.0):
+        """`live` (a live_asr.LiveSessions): while a live session is open, a job waits up to
+        `live_hold_s` before it starts, so dictation is not slowed by a long backlog. The
+        hold is per job and bounded, so jobs are never starved by a long live session."""
         self.runner = runner
+        self.live = live
+        self.live_hold_s = live_hold_s
         self.ttl = ttl_hours * 3600
         self.max_jobs = max_jobs
         self.jobs: Dict[str, dict] = {}
@@ -176,6 +183,10 @@ class TranscriptionJobs:
                 payload = self._payloads.pop(jid, None)
                 if job is None or payload is None:      # deleted while queued
                     return
+                if self.live is not None and self.live_hold_s > 0:
+                    await self.live.wait_idle(self.live_hold_s)
+                    if jid not in self.jobs:            # deleted while held
+                        return
                 job.update(status="running", started_at=time.time())
                 try:
                     job["result"] = await self.runner(*payload)

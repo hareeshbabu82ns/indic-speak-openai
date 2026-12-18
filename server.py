@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile  # noqa: E402
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse  # noqa: E402
@@ -32,11 +32,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException  # noqa
 
 import asr_engine  # noqa: E402
 import asr_service  # noqa: E402
+import live_asr  # noqa: E402
 import translation_engine  # noqa: E402
 import tts_engine  # noqa: E402
 from audio_utils import (ASR_SR, AUDIO_FORMATS, STREAMABLE_FORMATS, TTS_SR, Mp3StreamEncoder, decode_audio,  # noqa: E402
-                         encode_audio, float_to_pcm16, format_srt, format_vtt, has_ffmpeg, streaming_wav_header)
-from model_manager import MODALITIES, SUPPORTED_MODALITIES, ModelError, ModelManager  # noqa: E402
+                         encode_audio, float_to_pcm16, format_srt, format_vtt, has_ffmpeg, resample,
+                         streaming_wav_header)
+from model_manager import MODALITIES, PRIORITY_LIVE, SUPPORTED_MODALITIES, ModelError, ModelManager  # noqa: E402
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("server")
@@ -494,7 +496,11 @@ async def _job_runner(content: bytes, filename: Optional[str], params: dict) -> 
     return result
 
 
-asr_jobs = asr_service.TranscriptionJobs(_job_runner, ttl_hours=float(os.getenv("ASR_JOB_TTL_HOURS", "24")))
+live_sessions = live_asr.LiveSessions(max_sessions=int(os.getenv("ASR_LIVE_MAX_SESSIONS", "2")))
+asr_jobs = asr_service.TranscriptionJobs(_job_runner, ttl_hours=float(os.getenv("ASR_JOB_TTL_HOURS", "24")),
+                                         live=live_sessions, live_hold_s=float(os.getenv("ASR_LIVE_JOB_HOLD_S", "20")))
+LIVE_MAX_SECONDS = float(os.getenv("ASR_LIVE_MAX_SECONDS", "900"))
+LIVE_REROUTE_UNDER_S = 3.0      # auto routing decided on less audio than this is re-checked
 
 
 @app.post("/v1/audio/transcriptions/jobs", tags=["Audio"], status_code=202)
@@ -535,6 +541,132 @@ async def get_transcription_job(job_id: str):
 async def delete_transcription_job(job_id: str):
     """Forget a job and its transcript; a queued job is cancelled."""
     return asr_jobs.delete(job_id)
+
+
+def _live_decoder(model: str, language: Optional[str], mode: Optional[str]):
+    """decode(wav, final) for live_asr: `model=auto` routing as for uploads, run on the GPU
+    thread ahead of queued requests and jobs. Auto routing is decided on the first audio and
+    re-checked on each committed utterance (and while it rests on under 3 s of audio)."""
+    hint = asr_engine.normalize_language(language)
+    route: Dict[str, Any] = {}
+
+    async def decode(wav, final: bool) -> dict:
+        seconds = len(wav) / ASR_SR
+        if asr_service.is_auto(model):
+            if not route or final or (route["seconds"] < LIVE_REROUTE_UNDER_S and seconds > route["seconds"]):
+                spec, lang, reason, _ = await asr_router.route(wav, hint, priority=PRIORITY_LIVE)
+                route.update(spec=spec, lang=lang, reason=reason, seconds=seconds)
+            spec, lang, reason = route["spec"], route["lang"], route["reason"]
+        else:
+            spec, lang, reason = await manager.ensure_loaded(model, "asr"), hint, None
+        defaults = spec.get("default_params", {})
+        lang = lang if lang is not None else defaults.get("language")
+        script = asr_engine.normalize_mode(mode or defaults.get("mode"))
+
+        def job():
+            adapter = manager.adapter(spec["id"])
+            return asr_engine.transcribe(adapter, wav, lang, script, "transcribe", 0.0, None, 30.0)
+
+        record = await manager.run(job, priority=PRIORITY_LIVE)
+        return {"text": record["text"], "model": spec["id"], "language": record["language"], "route": reason}
+
+    return decode
+
+
+@app.websocket("/v1/audio/transcriptions/stream")
+async def transcription_stream(ws: WebSocket, model: str = "auto", language: Optional[str] = None,
+                               mode: Optional[str] = None, format: str = "pcm16", sample_rate: int = ASR_SR):
+    """Live speech to text over a WebSocket.
+
+    Query: model (default auto), language (en, te, ... or auto), mode (native / mixed /
+    romanised), format=pcm16 (mono signed 16-bit little-endian), sample_rate (default 16000).
+    Client -> server: binary audio frames; text {"type": "stop"} to end (the rest is committed).
+    Server -> client: {"type": "ready"}, {"type": "partial", "text"} (the uncommitted tail, may
+    change), {"type": "final", "text", "start", "end", "model", "language", "route"} (never
+    changes), {"type": "error", "message"}, and {"type": "done", "text"} before it closes."""
+    await ws.accept()
+    if format.lower() not in ("pcm16", "s16le", "pcm"):
+        await ws.send_json({"type": "error", "message": "format must be pcm16 (mono s16le)."})
+        await ws.close(code=1003)
+        return
+    if not 8000 <= sample_rate <= 96000:
+        await ws.send_json({"type": "error", "message": "sample_rate must be 8000 to 96000."})
+        await ws.close(code=1003)
+        return
+    if not live_sessions.try_open():
+        await ws.send_json({"type": "error", "message": "Too many live sessions; try again shortly.", "code": "busy"})
+        await ws.close(code=1013)
+        return
+    session = "live_" + uuid.uuid4().hex[:12]
+    lt = live_asr.LiveTranscriber(_live_decoder(model, language, mode))
+    fed = asyncio.Event()
+    stopping = False
+    received = 0
+    carry = b""
+
+    async def process():
+        while True:
+            await fed.wait()
+            fed.clear()
+            for ev in await lt.poll(partials=not stopping):
+                await ws.send_json(ev)
+            if stopping and not fed.is_set():
+                for ev in await lt.finish():
+                    await ws.send_json(ev)
+                await ws.send_json({"type": "done", "text": lt.text(), "seconds": round(received / ASR_SR, 2)})
+                return
+
+    logger.info("Live session %s opened (model=%s, language=%s)", session, model, language or "auto")
+    worker = asyncio.create_task(process())
+    try:
+        await ws.send_json({"type": "ready", "session": session, "model": model,
+                            "language": asr_engine.normalize_language(language) or "auto", "sample_rate": ASR_SR})
+        while not worker.done():
+            recv = asyncio.create_task(ws.receive())
+            done, _ = await asyncio.wait({recv, worker}, return_when=asyncio.FIRST_COMPLETED)
+            if recv not in done:
+                recv.cancel()
+                break
+            msg = recv.result()
+            if msg["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(msg.get("code", 1000))
+            if msg.get("bytes") is not None:
+                if stopping:
+                    continue
+                data = carry + msg["bytes"]
+                carry = data[len(data) - len(data) % 2:]
+                wav = live_asr.pcm16_to_float(data[:len(data) - len(data) % 2])
+                if sample_rate != ASR_SR:
+                    wav = await asyncio.get_running_loop().run_in_executor(None, resample, wav, sample_rate, ASR_SR)
+                lt.feed(wav)
+                received += len(wav)
+                if received >= LIVE_MAX_SECONDS * ASR_SR:
+                    stopping = True
+                fed.set()
+            elif msg.get("text"):
+                try:
+                    cmd = json.loads(msg["text"])
+                except ValueError:
+                    cmd = {}
+                if cmd.get("type") == "stop":
+                    stopping = True
+                    fed.set()
+        await worker            # raises if processing failed
+        await ws.close()
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.exception("Live session %s failed", session)
+        try:
+            msg = e.message if isinstance(e, ModelError) else (str(e) or type(e).__name__)
+            await ws.send_json({"type": "error", "message": msg})
+            await ws.close(code=1011)
+        except Exception:
+            pass
+    finally:
+        worker.cancel()
+        live_sessions.close()
+        logger.info("Live session %s closed after %.1f s of audio", session, received / ASR_SR)
 
 
 @app.post("/v1/audio/translations", tags=["Audio"])
@@ -1076,6 +1208,7 @@ async def health():
             "models": [{"id": m["id"], "status": m["status"], "backend": m["backend"]}
                        for m in manager.list_models() if m["modality"] == "asr"],
             "jobs": asr_jobs.counts(),
+            "live_sessions": live_sessions.active,
         },
         "sample_rates": {"tts": TTS_SR, "asr": ASR_SR},
     }

@@ -15,16 +15,18 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import itertools
 import json
 import logging
 import os
 import platform
+import queue
 import re
 import subprocess
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -250,6 +252,61 @@ def slugify_model_id(repo_id: str) -> str:
 
 
 # ----------------------------------------------------------------------------
+# GPU worker: one thread, a priority queue in front of it
+# ----------------------------------------------------------------------------
+PRIORITY_LIVE = 0       # live (streaming) transcription: someone is watching the text appear
+PRIORITY_NORMAL = 10    # requests, jobs, loads
+
+
+class PriorityExecutor:
+    """A single worker thread that takes the waiting call with the lowest priority first
+    (FIFO within a priority). Enough of the Executor API for ModelManager."""
+
+    def __init__(self, thread_name: str = "gpu"):
+        self._queue: "queue.PriorityQueue" = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._shutdown = False
+        self._thread = threading.Thread(target=self._work, name=thread_name, daemon=True)
+        self._thread.start()
+
+    def submit(self, fn: Callable, *args, priority: int = PRIORITY_NORMAL) -> Future:
+        if self._shutdown:
+            raise RuntimeError("executor is shut down")
+        fut: Future = Future()
+        self._queue.put((priority, next(self._seq), fut, fn, args))
+        return fut
+
+    def pending(self) -> int:
+        return self._queue.qsize()
+
+    def _work(self) -> None:
+        while True:
+            _, _, fut, fn, args = self._queue.get()
+            if fut is None:
+                return
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as e:      # noqa: BLE001 - handed to the caller
+                fut.set_exception(e)
+
+    def shutdown(self, wait: bool = False, cancel_futures: bool = False) -> None:
+        self._shutdown = True
+        if cancel_futures:
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item[2] is not None:
+                    item[2].cancel()
+        self._queue.put((1 << 30, next(self._seq), None, None, ()))
+        if wait:
+            self._thread.join()
+
+
+# ----------------------------------------------------------------------------
 # Manager
 # ----------------------------------------------------------------------------
 class ModelManager:
@@ -257,7 +314,7 @@ class ModelManager:
         self.config_path = Path(config_path)
         self.hf_token: Optional[str] = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or None
         self._lock = threading.RLock()
-        self._gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")
+        self._gpu = PriorityExecutor(thread_name="gpu")
         self._factories: Dict[str, Callable[[dict], Any]] = {}
         self._loaded: Dict[str, dict] = {}       # model_id -> {adapter, loaded_at, last_used, memory_bytes}
         self._tasks: Dict[str, dict] = {}
@@ -797,12 +854,13 @@ class ModelManager:
         return self.get_task(task_id)
 
     # -- load / unload -------------------------------------------------------
-    async def run(self, fn: Callable, *args):
-        """Run `fn` on the single GPU worker thread."""
-        return await asyncio.get_running_loop().run_in_executor(self._gpu, fn, *args)
+    async def run(self, fn: Callable, *args, priority: int = PRIORITY_NORMAL):
+        """Run `fn` on the single GPU worker thread. Lower `priority` runs first among
+        waiting calls (live transcription uses PRIORITY_LIVE); a running call is never preempted."""
+        return await asyncio.wrap_future(self._gpu.submit(fn, *args, priority=priority))
 
-    def submit(self, fn: Callable, *args):
-        return self._gpu.submit(fn, *args)
+    def submit(self, fn: Callable, *args, priority: int = PRIORITY_NORMAL):
+        return self._gpu.submit(fn, *args, priority=priority)
 
     async def ensure_loaded(self, model: Optional[str], modality: Optional[str] = None) -> dict:
         """Resolve, download if needed, and load a model. Returns its registry entry."""
