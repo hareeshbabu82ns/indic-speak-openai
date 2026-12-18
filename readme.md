@@ -116,6 +116,7 @@ with open("speech.mp3", "rb") as audio:
 | `POST` | `/v1/audio/speech` | TTS: `mp3`, `wav`, `flac`, `pcm`; `stream`, `speed`, `style`, `save` |
 | `POST` | `/v1/audio/transcriptions` | ASR: `json`, `text`, `verbose_json`, `srt`, `vtt`; `language`, `mode`; `model=auto` routes (below) |
 | `POST` `GET` `DELETE` | `/v1/audio/transcriptions/jobs`, `/v1/audio/transcriptions/jobs/{id}` | Background transcription for long recordings (below) |
+| `WS` | `/v1/audio/transcriptions/stream` | Live speech to text: partial text while speaking, final text per utterance (below) |
 | `POST` | `/v1/audio/translations` | English (Whisper) or romanised (Indic-Transcribe) transcript |
 | `GET` | `/v1/audio/voices`, `/v1/audio/languages` | Voice and language catalogs per model |
 | `POST` | `/v1/chat/completions` | OpenAI chat completions served by translation models; `target_language`, `task`, `script`, `stream` |
@@ -148,6 +149,23 @@ curl -X DELETE http://localhost:8000/v1/audio/transcriptions/jobs/asrjob_...    
 
 `model` defaults to `auto` and `save` to `false`. A completed job's `result` has `text`, `language`, `duration`, `segments` (`start`, `end`, `text`), `model`, `route` (for example `detected:te`) and `language_scores`. A failed job's `error` has `message`, `code`, `status` and `retryable`. Jobs run one at a time, live in memory for `ASR_JOB_TTL_HOURS` (24) and are lost on restart; a 404 means submit again. `/health` reports the ASR models, where `auto` routes and job counts under `asr`.
 
+### Live speech to text (WebSocket)
+
+`ws://host:8000/v1/audio/transcriptions/stream?language=te&model=auto&format=pcm16&sample_rate=16000`
+
+The models are batch models, so this is pseudo-streaming: the server keeps the audio not yet committed (at most ~20 s) and re-transcribes it about every second of new audio.
+
+- Client sends binary frames of mono signed 16-bit little-endian PCM (`format=pcm16`; any `sample_rate` from 8000 to 96000, resampled to 16 kHz), then the text message `{"type": "stop"}`.
+- Server sends `{"type": "ready"}`, then `{"type": "partial", "text"}` for the uncommitted tail (it can change on the next pass) and `{"type": "final", "text", "start", "end", "model", "language", "route"}` when the speaker pauses for 0.7 s, or when the window reaches 20 s and is cut at its quietest point. A final never changes; show finals followed by the latest partial. After `stop` it commits the rest and sends `{"type": "done", "text"}` (all finals joined) and closes. Errors arrive as `{"type": "error", "message"}`.
+- Routing is the same as `model=auto` above: a language hint skips detection; without one the route is decided on the first audio and checked again on each utterance. Silence is never decoded.
+- Live decodes go ahead of queued requests and jobs on the GPU thread (a running decode is never interrupted), and while a live session is open a job waits up to `ASR_LIVE_JOB_HOLD_S` (20 s) before it starts. At most `ASR_LIVE_MAX_SESSIONS` (2) sessions at once (more get `{"type": "error", "code": "busy"}` and close code 1013); a session ends after `ASR_LIVE_MAX_SECONDS` (900) of audio.
+
+On an M-series Mac Studio the first partial arrives about 1.2 to 1.5 s after speech starts; each pass over a 2 to 5 s window takes 0.2 to 0.5 s. Try it with a file played at real-time speed:
+
+```bash
+python live_client.py note.m4a --language te    # prints events with timings; --url ws://host:port
+```
+
 ## Notes
 
 - `indic-transcribe-core` emits native script only. `mode=romanised` and `/v1/audio/translations` return an ISO 15919 transliteration; `mode=mixed` returns native script. The delivered mode is in the `X-Script-Mode` header.
@@ -160,6 +178,7 @@ curl -X DELETE http://localhost:8000/v1/audio/transcriptions/jobs/asrjob_...    
 ```bash
 python test_api.py
 python test_asr_routing.py      # offline checks of model=auto routing decisions
+python test_live_asr.py         # offline checks of live windowing, commits and GPU priorities
 ```
 
 Runs against a live server; `--skip-lifecycle` skips the model download test. The translation group runs inference when a translation model is on disk (`--translation-model ID` picks one); `--only translation,system` runs selected groups.
